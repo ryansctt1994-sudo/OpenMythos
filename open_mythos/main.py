@@ -692,13 +692,13 @@ class LTIInjection(nn.Module):
     Without constraints, A can develop spectral radius ≥ 1, causing the hidden
     state to explode across loop iterations and destabilize training.
 
-    This class guarantees ρ(A) < 1 by construction via a ZOH discretization:
+    This class constrains the diagonal A via a ZOH discretization:
         A_continuous = Diag(-exp(log_A))       always negative diagonal
         A_discrete   = exp(Δt · A_continuous)  element-wise, values in (0, 1)
 
-    where log_A and log_dt are learned parameters and exp ensures positivity.
-    This makes looped model training robust to hyperparameter choices and stable
-    even at high learning rates.
+    Finite learned parameters are mapped to representable values strictly inside
+    (0, 1), including at floating-point saturation. This bounds the linear A
+    component; it does not establish stability of the full nonlinear update.
     """
 
     def __init__(self, dim: int):
@@ -717,12 +717,23 @@ class LTIInjection(nn.Module):
 
         Returns:
             1-D tensor of shape (dim,) with all values strictly in (0, 1),
-            guaranteeing ρ(A) < 1 regardless of learned parameter values.
+            for finite learned parameters, in the parameter dtype.
         """
         # Compute in log space to avoid 0 * inf = NaN when log_dt → -∞, log_A → +∞.
         # dt * A_c = -exp(log_dt) * exp(log_A) = -exp(log_dt + log_A)
-        # Clamp keeps the product finite in float32 for any gradient step size.
-        return torch.exp(-torch.exp((self.log_dt + self.log_A).clamp(-20, 20)))
+        # Use at least float32 so exp(20) cannot overflow a float16 intermediate.
+        dtype = self.log_A.dtype
+        compute_dtype = (
+            torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        )
+        log_decay = self.log_dt.to(compute_dtype) + self.log_A.to(compute_dtype)
+        diagonal = torch.exp(-torch.exp(log_decay.clamp(-20, 20))).to(dtype)
+        # The real-valued formula can round to 1 or underflow to 0. Clamp after
+        # conversion so the returned dtype also satisfies the strict interval.
+        limits = torch.finfo(dtype)
+        one = torch.ones((), dtype=dtype, device=diagonal.device)
+        ceiling = torch.nextafter(one, torch.zeros_like(one))
+        return diagonal.clamp(min=torch.full_like(one, limits.tiny), max=ceiling)
 
     def forward(
         self, h: torch.Tensor, e: torch.Tensor, transformer_out: torch.Tensor
@@ -800,10 +811,11 @@ class RecurrentBlock(nn.Module):
     The encoded input e (output of the Prelude) is injected at every step to keep
     the original input signal alive across arbitrary loop depth, preventing drift.
     The ACT mechanism produces a weighted sum of hidden states across iterations,
-    where the weights reflect when each position converged.
+    where each position's weights sum to one. Positions still running at the
+    loop budget receive their unspent probability mass on the final state.
 
-    More loop iterations at inference = deeper reasoning chains, following the
-    depth-extrapolation property of looped transformers (Saunshi et al., 2025).
+    More loop iterations at inference increase the available recurrent depth;
+    any resulting task-quality benefit requires separate evaluation.
     """
 
     def __init__(self, cfg: MythosConfig):
@@ -840,14 +852,18 @@ class RecurrentBlock(nn.Module):
             freqs_cis-- precomputed RoPE frequencies
             mask     -- additive causal mask or None
             n_loops  -- number of loop iterations; defaults to cfg.max_loop_iters.
-                        Can be increased at inference for deeper reasoning (depth extrapolation).
+                        Can be increased to evaluate inference depth extrapolation.
             kv_cache -- cache dict passed through to the inner TransformerBlock;
                         each loop iteration uses a separate cache key
 
         Returns:
-            ACT-weighted sum of hidden states across iterations, shape (B, T, dim)
+            Normalized ACT-weighted sum across iterations, shape (B, T, dim).
         """
-        n_loops = n_loops or self.cfg.max_loop_iters
+        n_loops = self.cfg.max_loop_iters if n_loops is None else n_loops
+        if type(n_loops) is not int or n_loops <= 0:
+            raise ValueError("n_loops must be a positive integer")
+        if not (0.0 < self.cfg.act_threshold <= 1.0):
+            raise ValueError("act_threshold must lie in (0, 1]")
         B, T, D = h.shape
 
         halted = torch.zeros(B, T, device=h.device, dtype=torch.bool)
@@ -865,22 +881,26 @@ class RecurrentBlock(nn.Module):
             p = self.act(h)  # (B, T)
             still_running = ~halted
 
-            # ACT remainder trick: once cumulative_p + p crosses threshold,
-            # assign the remaining probability mass as the final weight.
+            # ACT remainder trick: on threshold crossing OR the final budgeted
+            # loop, assign all remaining mass. Otherwise slow-halting tokens
+            # return a partial weighted sum whose scale depends on the budget.
             # Gate by still_running so halted positions contribute exactly
             # once (on the halting step) and zero thereafter — otherwise
             # threshold<1 leaves a non-zero remainder that leaks every step.
             remainder = (1.0 - cumulative_p).clamp(min=0)
+            finishing = (cumulative_p + p >= self.cfg.act_threshold) | (
+                t == n_loops - 1
+            )
             weight = torch.where(
-                cumulative_p + p >= self.cfg.act_threshold,
+                finishing,
                 remainder,
                 p,
             )
             weight = weight * still_running.float()
             h_out = h_out + weight.unsqueeze(-1) * h
 
-            cumulative_p = cumulative_p + p * still_running.float()
-            halted = halted | (cumulative_p >= self.cfg.act_threshold)
+            cumulative_p = cumulative_p + weight
+            halted = halted | (still_running & finishing)
 
             # Only short-circuit when there is no KV cache to keep consistent.
             # With a cache, every loop depth must run on every forward pass so
